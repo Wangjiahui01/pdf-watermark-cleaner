@@ -1,0 +1,12 @@
+.venv/
+.build/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.spec
+*.pdf
+*.zip
+*.exe
+.pytest_cache/
+.mypy_cache/
