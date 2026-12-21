@@ -48,7 +48,7 @@ PDF水印清理.exe --cli "D:\待处理" -o "D:\处理结果" --report "D:\处�
 
 ## MCP 服务
 
-仓库另含本地 stdio MCP 服务，兼容支持 stdio MCP 的 AI 客户端。它提供 `analyze_pdf_watermarks` 和 `remove_pdf_watermarks` 两个工具：先分析并返回候选 ID，再按选中 ID 另存处理结果。服务默认只允许访问启动目录；建议通过 `PDF_WATERMARK_ALLOWED_DIRS` 设置专用输入/输出目录。接入步骤见[《MCP 接入说明》](docs/MCP接入.md)。
+仓库另含本地 stdio MCP 服务，兼容支持 stdio MCP 的 AI 客户端。它提供 `analyze_pdf_watermarks` 和 `remove_pdf_watermarks` 两个工具：先分析并返回候选 ID，再按选中 ID 另存处理结果。服务默认只允许访问启动目录；建议通过 `PDF_WATERMARK_ALLOWED_DIRS` 设置专用输入/输出目录。接入步骤见[《MCP 接入说明》](docs/mcp-setup-zh.md)。
 
 MCP 工具会把候选水印文字、文件名和输出路径返回给 AI 客户端。PDF 文件本身在本地处理；请只把适合交给 AI 查看候选信息的目录加入允许列表。
 

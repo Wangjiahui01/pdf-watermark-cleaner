@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.1.1
+
+- Fixes Windows PowerShell Unicode path handling in the rebuild script.
+- Makes the build script produce the same ASCII-named ZIP used by GitHub Releases.
+
 ## v1.1.0
 
 - Adds a local stdio MCP service with analyze-first, candidate-ID-based cleanup tools.

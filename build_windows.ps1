@@ -1,6 +1,7 @@
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$appName = "PDF" + [string][char]0x6C34 + [string][char]0x5370 + [string][char]0x6E05 + [string][char]0x7406
 $venvPath = Join-Path $repoRoot ".venv"
 $pythonPath = Join-Path $venvPath "Scripts\python.exe"
 $distPath = Join-Path $repoRoot "dist"
@@ -16,7 +17,7 @@ if (-not (Test-Path -LiteralPath $pythonPath)) {
 if ($LASTEXITCODE -ne 0) { throw "Failed to install build requirements." }
 
 & $pythonPath -m PyInstaller --noconfirm --clean --onedir --windowed `
-    --name "PDF水印清理" `
+    --name $appName `
     --icon (Join-Path $repoRoot "src\app.ico") `
     --distpath $distPath `
     --workpath $workPath `
@@ -31,9 +32,9 @@ if ($LASTEXITCODE -ne 0) { throw "Failed to install build requirements." }
     (Join-Path $repoRoot "src\pdf_watermark_cleaner.py")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
-$appPath = Join-Path $distPath "PDF水印清理"
-Copy-Item -LiteralPath (Join-Path $repoRoot "docs\使用说明.md") -Destination $appPath -Force
-Copy-Item -LiteralPath (Join-Path $repoRoot "docs\MCP接入.md") -Destination $appPath -Force
+$appPath = Join-Path $distPath $appName
+Copy-Item -LiteralPath (Join-Path $repoRoot "docs\user-guide-zh.md") -Destination (Join-Path $appPath "USER_GUIDE_ZH.md") -Force
+Copy-Item -LiteralPath (Join-Path $repoRoot "docs\mcp-setup-zh.md") -Destination (Join-Path $appPath "MCP_SETUP_ZH.md") -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "src\pdf_watermark_mcp.py") -Destination $appPath -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "src\wm_core.py") -Destination $appPath -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "requirements.txt") -Destination $appPath -Force
@@ -44,7 +45,7 @@ $licenseOutput = Join-Path $appPath "licenses"
 New-Item -ItemType Directory -Force -Path $licenseOutput | Out-Null
 Copy-Item -Path (Join-Path $repoRoot "licenses\third-party\*") -Destination $licenseOutput -Force
 
-$archivePath = Join-Path $distPath "PDF水印清理-v1.1.0-win-x64.zip"
+$archivePath = Join-Path $distPath "pdf-watermark-cleaner-v1.1.1-windows-x64.zip"
 Compress-Archive -Path $appPath -DestinationPath $archivePath -CompressionLevel Optimal -Force
 $hash = Get-FileHash -LiteralPath $archivePath -Algorithm SHA256
 $checksumPath = "$archivePath.sha256"
