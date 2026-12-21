@@ -33,13 +33,18 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
 $appPath = Join-Path $distPath "PDF水印清理"
 Copy-Item -LiteralPath (Join-Path $repoRoot "docs\使用说明.md") -Destination $appPath -Force
+Copy-Item -LiteralPath (Join-Path $repoRoot "docs\MCP接入.md") -Destination $appPath -Force
+Copy-Item -LiteralPath (Join-Path $repoRoot "src\pdf_watermark_mcp.py") -Destination $appPath -Force
+Copy-Item -LiteralPath (Join-Path $repoRoot "src\wm_core.py") -Destination $appPath -Force
+Copy-Item -LiteralPath (Join-Path $repoRoot "requirements.txt") -Destination $appPath -Force
+Copy-Item -LiteralPath (Join-Path $repoRoot "requirements-mcp.txt") -Destination $appPath -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "LICENSE") -Destination $appPath -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md") -Destination $appPath -Force
 $licenseOutput = Join-Path $appPath "licenses"
 New-Item -ItemType Directory -Force -Path $licenseOutput | Out-Null
 Copy-Item -Path (Join-Path $repoRoot "licenses\third-party\*") -Destination $licenseOutput -Force
 
-$archivePath = Join-Path $distPath "PDF水印清理-v1.0.0-win-x64.zip"
+$archivePath = Join-Path $distPath "PDF水印清理-v1.1.0-win-x64.zip"
 Compress-Archive -Path $appPath -DestinationPath $archivePath -CompressionLevel Optimal -Force
 $hash = Get-FileHash -LiteralPath $archivePath -Algorithm SHA256
 $checksumPath = "$archivePath.sha256"

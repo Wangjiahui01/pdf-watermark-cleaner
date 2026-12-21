@@ -111,6 +111,37 @@ class PublicBehaviourTests(unittest.TestCase):
         self.assertIn("Body text stays in the output.", result[0].get_text())
         result.close()
 
+    def test_selected_annotation_does_not_remove_other_annotations(self):
+        source = self.save_page("two-annotations-base.pdf")
+        doc = pymupdf.open(source)
+        for rect, label in (
+            (pymupdf.Rect(80, 250, 260, 420), "DRAFT"),
+            (pymupdf.Rect(300, 250, 500, 420), "REVIEW"),
+        ):
+            annot = doc[0].add_freetext_annot(
+                rect, label, fontsize=42, text_color=(0.8, 0.8, 0.8)
+            )
+            annot.set_opacity(0.5)
+            annot.update()
+        annotated = self.root / "two-annotations.pdf"
+        doc.save(annotated)
+        doc.close()
+
+        candidates = wm_core.analyze_document(annotated)[0].candidates
+        self.assertEqual(len(candidates), 2)
+        selected = next(candidate for candidate in candidates if candidate.text == "DRAFT")
+        targets = [(selected.page_number, start, end)
+                   for start, end in selected.all_blocks()]
+        output = self.root / "one-annotation-removed.pdf"
+        removed, _ = wm_core.remove_watermarks(annotated, output, targets)
+
+        self.assertEqual(removed, 1)
+        result = pymupdf.open(output)
+        remaining = list(result[0].annots() or [])
+        self.assertEqual(len(remaining), 1)
+        self.assertEqual(remaining[0].info.get("content"), "REVIEW")
+        result.close()
+
     def test_unique_overlay_image_on_text_page_is_removed(self):
         source = self.save_page("image-base.pdf", width=1200, height=800)
         doc = pymupdf.open(source)

@@ -6,7 +6,7 @@
 
 很多 PDF 水印不是阅读器菜单里的“水印对象”：它可能已经写进页面内容流，或作为注释、图片放在页面上。此时阅读器的删除按钮找不到目标。本工具会逐页识别可处理的水印，删除选中的内容，并把结果另存为新文件。
 
-这是一个**本地离线工具**。图形界面和命令行均在本机处理 PDF，不会把输入文件上传到本项目的服务器。
+这是一个**本地离线工具**。图形界面、命令行和 MCP 服务均在用户电脑处理 PDF，不会把输入文件上传到本项目的服务器。
 
 ## 下载使用
 
@@ -44,7 +44,13 @@ PDF水印清理.exe --cli "D:\PDF\输入.pdf" -o "D:\输出\输入_无水印.pdf
 PDF水印清理.exe --cli "D:\待处理" -o "D:\处理结果" --report "D:\处理结果\报告.txt"
 ```
 
-文件夹模式会逐份处理并写出报告。没有候选水印的 PDF 会原样复制到输出目录。当前仓库**没有 MCP server**；如果需要把清理能力直接注册为 ChatGPT、Codex 或其他 MCP 客户端的工具，可以在现有命令行能力上增加本地 stdio MCP 适配层。
+文件夹模式会逐份处理并写出报告。没有候选水印的 PDF 会原样复制到输出目录。
+
+## MCP 服务
+
+仓库另含本地 stdio MCP 服务，兼容支持 stdio MCP 的 AI 客户端。它提供 `analyze_pdf_watermarks` 和 `remove_pdf_watermarks` 两个工具：先分析并返回候选 ID，再按选中 ID 另存处理结果。服务默认只允许访问启动目录；建议通过 `PDF_WATERMARK_ALLOWED_DIRS` 设置专用输入/输出目录。接入步骤见[《MCP 接入说明》](docs/MCP接入.md)。
+
+MCP 工具会把候选水印文字、文件名和输出路径返回给 AI 客户端。PDF 文件本身在本地处理；请只把适合交给 AI 查看候选信息的目录加入允许列表。
 
 ## 从源码运行
 
@@ -55,6 +61,12 @@ py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 python src\pdf_watermark_cleaner.py
+```
+
+安装 MCP 服务依赖：
+
+```powershell
+python -m pip install -r requirements-mcp.txt
 ```
 
 运行检查：
@@ -70,7 +82,7 @@ python -m pip install -r requirements-build.txt
 .\build_windows.ps1
 ```
 
-打包结果位于 `dist\PDF水印清理`，压缩下载包位于 `dist\PDF水印清理-v1.0.0-win-x64.zip`。
+打包结果位于 `dist\PDF水印清理`，压缩下载包位于 `dist\PDF水印清理-v1.1.0-win-x64.zip`。
 
 ## 许可证
 

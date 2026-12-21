@@ -337,8 +337,9 @@ def _analyze_page(
     if len(candidates) > 1:
         merged: dict[tuple, list[Candidate]] = {}
         for cand in candidates:
+            annotation_key = cand.start if cand.font == "annotation" else None
             key = (cand.text, cand.color_hex, round(cand.opacity, 2),
-                   round(cand.size, 1))
+                   round(cand.size, 1), cand.font, annotation_key)
             merged.setdefault(key, []).append(cand)
         if len(merged) < len(candidates):
             flattened: list[Candidate] = []
@@ -393,10 +394,14 @@ def _analyze_page(
                 text = "(注释水印)"
             opacity = float(annot.opacity or 1.0)
             rect = annot.rect
+            page_area = max(1.0, page.rect.width * page.rect.height)
+            if atype == "FreeText" and opacity >= opacity_threshold:
+                if rect.width * rect.height / page_area < 0.04:
+                    continue
             candidates.append(
                 Candidate(
                     page_number=page_number,
-                    start=-1,
+                    start=-annot.xref,
                     end=-1,
                     text=text,
                     color_hex="#FFFFFF",
@@ -463,18 +468,27 @@ def remove_watermarks(src, dst, targets):
             page = doc[page_number - 1]
 
             # 先处理注释型水印（start=-1 标记）
-            annot_spans = [s for s in spans if s[0] == -1]
+            annot_spans = [s for s in spans if s[0] < 0]
             if annot_spans:
-                try:
-                    for annot in list(page.annots() or []):
-                        atype = annot.type[1] if annot.type else ""
-                        if atype in ("FreeText", "Stamp"):
+                annot_removed = 0
+                for annot_span in annot_spans:
+                    target_xref = -annot_span[0] if annot_span[0] < -1 else None
+                    try:
+                        for annot in list(page.annots() or []):
+                            atype = annot.type[1] if annot.type else ""
+                            if atype not in ("FreeText", "Stamp"):
+                                continue
+                            if target_xref is not None and annot.xref != target_xref:
+                                continue
                             page.delete_annot(annot)
                             removed += 1
-                    notes.append("第" + str(page_number) + "页：删除" + str(len(annot_spans)) + "处注释水印")
-                except Exception as exc:
-                    notes.append("第" + str(page_number) + "页：注释删除失败 " + str(exc))
-                spans = [s for s in spans if s[0] != -1]
+                            annot_removed += 1
+                            break
+                    except Exception as exc:
+                        notes.append("第" + str(page_number) + "页：注释删除失败 " + str(exc))
+                if annot_removed:
+                    notes.append("第" + str(page_number) + "页：删除" + str(annot_removed) + "处注释水印")
+                spans = [s for s in spans if s[0] >= 0]
                 if not spans:
                     continue
 
