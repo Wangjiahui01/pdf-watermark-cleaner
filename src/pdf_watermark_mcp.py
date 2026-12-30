@@ -67,10 +67,16 @@ def _output_pdf(output_pdf: str, input_path: Path) -> Path:
 
 
 def _candidate_kind(candidate: wm_core.Candidate) -> str:
+    if candidate.kind:
+        return candidate.kind
     if candidate.font == "image":
         return "image"
     if candidate.font == "annotation":
         return "annotation"
+    if candidate.font == "ocg":
+        return "ocg"
+    if candidate.font == "vector":
+        return "vector"
     return "text"
 
 
@@ -99,6 +105,7 @@ def _collect_candidates(path: Path):
                     "rotation": candidate.rotation,
                     "bbox": list(candidate.bbox) if candidate.bbox else None,
                     "matched_blocks": len(candidate.all_blocks()),
+                    "embedded_object": bool(candidate.source_xref),
                 }
             )
     return reports, records, candidates_by_id, notes
@@ -107,6 +114,11 @@ def _collect_candidates(path: Path):
 @mcp.tool()
 def analyze_pdf_watermarks(input_pdf: str) -> dict:
     """Scan every page and return selectable watermark candidate IDs.
+
+    Covers text (including rotated, tiled, keyword and overlay text), image,
+    annotation, optional-content layer, vector-path and embedded Form/Pattern
+    watermark objects. Watermarks already rasterized into a scanned page image
+    cannot be removed losslessly and are not returned as candidates.
 
     The input PDF must be inside a directory listed in
     PDF_WATERMARK_ALLOWED_DIRS. If unset, only the server's current working
@@ -122,7 +134,11 @@ def analyze_pdf_watermarks(input_pdf: str) -> dict:
         "notes": notes,
         "next_step": (
             "Pass selected candidate_id values to remove_pdf_watermarks."
-            if candidates else "No supported watermark candidates were found."
+            if candidates else (
+                "No removable watermark candidates were found. Watermarks baked "
+                "into scanned page pixels need image restoration and are not "
+                "supported by this tool."
+            )
         ),
     }
 
@@ -156,10 +172,7 @@ def remove_pdf_watermarks(
     targets = []
     for candidate_id in candidate_ids:
         candidate = candidates_by_id[candidate_id]
-        targets.extend(
-            (candidate.page_number, start, end)
-            for start, end in candidate.all_blocks()
-        )
+        targets.extend(candidate.targets())
 
     removed, notes = wm_core.remove_watermarks(source, destination, targets)
     return {

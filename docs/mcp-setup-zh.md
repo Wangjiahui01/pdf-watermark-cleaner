@@ -4,8 +4,10 @@
 
 服务公开两个工具：
 
-- `analyze_pdf_watermarks`：扫描允许目录中的 PDF 全部页面，返回候选水印 ID、页码和识别依据。
+- `analyze_pdf_watermarks`：扫描允许目录中的 PDF 全部页面，返回候选水印 ID、页码、类型（`text`、`image`、`annotation`、`ocg`、`vector`）、识别依据，以及 `embedded_object`（水印是否位于 Form XObject / Pattern 等嵌入对象中）。
 - `remove_pdf_watermarks`：接收选中的候选 ID，把结果另存为新 PDF。
+
+可识别的候选包括文字水印（浅色、半透明、大字号、倾斜、平铺、遮挡正文、水印关键词）、透明或蒙版叠加图片、注释对象、OCG 水印图层、矢量路径，以及嵌套在 Form XObject / 平铺 Pattern 里的水印。已经栅格化进扫描页图片像素里的水印无法无损移除，不会作为候选返回。
 
 服务默认只访问启动目录。推荐通过 `PDF_WATERMARK_ALLOWED_DIRS` 明确指定允许读取和写入的文件夹。输入、输出都必须在允许目录内；输出目录必须预先存在；输出文件不得覆盖输入文件或已有文件。
 
@@ -57,6 +59,6 @@ env = { PDF_WATERMARK_ALLOWED_DIRS = "D:/PDFs;D:/PDFs/cleaned" }
 
 ## AI 使用流程
 
-让 AI 先调用 `analyze_pdf_watermarks`，检查候选文字、类型和页码，再把确认要处理的 `candidate_id` 传给 `remove_pdf_watermarks`。工具要求显式传入候选 ID，并拒绝覆盖现有文件。
+让 AI 先调用 `analyze_pdf_watermarks`，检查候选文字、类型、页码和识别依据，再把确认要处理的 `candidate_id` 传给 `remove_pdf_watermarks`。工具要求显式传入候选 ID，并拒绝覆盖现有文件；嵌入对象中的水印按对象删除，同一嵌入对象被多页复用时会一并生效。
 
 MCP 结果会把候选水印文字、文件名和输出路径返回给 AI 客户端。PDF 文件本身由本地进程读取和处理；候选信息会进入 AI 客户端上下文，因此请只配置适合交给该 AI 查看信息的目录。

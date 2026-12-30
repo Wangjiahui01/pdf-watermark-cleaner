@@ -114,6 +114,56 @@ class McpServerTests(unittest.TestCase):
             message = " ".join(item.text for item in result.content if hasattr(item, "text"))
             self.assertIn("outside the configured directories", message)
 
+    def test_mcp_removes_candidate_inside_form_xobject(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            stamp_path = root / "stamp.pdf"
+            stamp_doc = pymupdf.open()
+            stamp_page = stamp_doc.new_page(width=595, height=842)
+            stamp_page.insert_text(
+                (120, 420), "FORM WATERMARK", fontsize=46,
+                color=(0.7, 0.7, 0.75), fill_opacity=0.4,
+            )
+            stamp_doc.save(stamp_path)
+            stamp_doc.close()
+
+            input_path = root / "form.pdf"
+            doc = pymupdf.open()
+            page = doc.new_page(width=595, height=842)
+            page.insert_text((48, 72), "MCP form body", fontsize=11)
+            with pymupdf.open(stamp_path) as source:
+                page.show_pdf_page(page.rect, source, 0, overlay=True)
+            doc.save(input_path)
+            doc.close()
+            output_path = root / "form-clean.pdf"
+
+            async def call_tools():
+                async with Client(mcp) as client:
+                    analysis = await client.call_tool(
+                        "analyze_pdf_watermarks", {"input_pdf": str(input_path)}
+                    )
+                    payload = _tool_payload(analysis)
+                    self.assertTrue(payload["candidates"][0]["embedded_object"])
+                    candidate_id = payload["candidates"][0]["candidate_id"]
+                    removal = await client.call_tool(
+                        "remove_pdf_watermarks",
+                        {
+                            "input_pdf": str(input_path),
+                            "output_pdf": str(output_path),
+                            "candidate_ids": [candidate_id],
+                        },
+                    )
+                    return _tool_payload(removal)
+
+            with patch.dict(os.environ, {_ALLOWED_DIRS_ENV: str(root)}):
+                result = asyncio.run(call_tools())
+
+            self.assertGreaterEqual(result["removed_blocks"], 1)
+            with pymupdf.open(output_path) as cleaned:
+                text = cleaned[0].get_text()
+                self.assertIn("MCP form body", text)
+                self.assertNotIn("FORM WATERMARK", text)
+
 
 if __name__ == "__main__":
     unittest.main()

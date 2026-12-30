@@ -6,15 +6,27 @@
 
 from __future__ import annotations
 
+import shutil
 import sys
+import tempfile
 import threading
-import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
 import tkinter as tk
 
 from PIL import Image, ImageTk
+
+try:
+    from tkinterdnd2 import DND_FILES, TkinterDnD
+
+    _TK_BASE = TkinterDnD.Tk
+    _DND_AVAILABLE = True
+except Exception:  # 未安装拖放组件时仍可使用按钮添加文件
+    DND_FILES = None
+    TkinterDnD = None
+    _TK_BASE = tk.Tk
+    _DND_AVAILABLE = False
 
 APP_TITLE = "PDF 水印清理"
 
@@ -43,6 +55,126 @@ def _f(size: int, bold: bool = False, display: bool = False):
     family = DISPLAY if display else BODY
     weight = "bold" if bold else "normal"
     return (family, size, weight)
+
+
+def parse_drop_data(data: str) -> list[Path]:
+    """解析 tkdnd 的 Tcl 列表数据（支持空格路径、花括号和多个文件）。"""
+    text = (data or "").strip()
+    if not text:
+        return []
+    items: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+            if depth > 1:
+                buf.append(ch)
+        elif ch == "}":
+            if depth > 0:
+                depth -= 1
+                if depth > 0:
+                    buf.append(ch)
+            else:
+                buf.append(ch)
+        elif ch.isspace() and depth == 0:
+            if buf:
+                items.append("".join(buf))
+                buf = []
+        elif ch == "\\" and depth == 0 and i + 1 < n and text[i + 1] in ' \t{}"\\':
+            buf.append(text[i + 1])
+            i += 1
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        items.append("".join(buf))
+    return [Path(item) for item in items if item.strip()]
+
+
+def collect_pdf_paths(paths) -> list[Path]:
+    """把拖入的文件/文件夹展开为去重后的 PDF 文件列表。"""
+    result: list[Path] = []
+    seen: set[str] = set()
+
+    def add(path: Path):
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        key = str(resolved).casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        result.append(resolved)
+
+    for raw in paths:
+        try:
+            path = Path(raw).expanduser()
+        except Exception:
+            continue
+        try:
+            if path.is_dir():
+                for child in sorted(path.iterdir()):
+                    try:
+                        if child.is_file() and child.suffix.lower() == ".pdf":
+                            add(child)
+                    except OSError:
+                        continue
+            elif path.is_file() and path.suffix.lower() == ".pdf":
+                add(path)
+        except OSError:
+            continue
+    return result
+
+
+def _work_area(root) -> tuple[int, int, int, int]:
+    """返回 Windows 桌面可用工作区 (left, top, width, height)，避开任务栏。"""
+    try:
+        import ctypes
+
+        class _Rect(ctypes.Structure):
+            _fields_ = [
+                ("left", ctypes.c_long),
+                ("top", ctypes.c_long),
+                ("right", ctypes.c_long),
+                ("bottom", ctypes.c_long),
+            ]
+
+        rect = _Rect()
+        if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+            width = rect.right - rect.left
+            height = rect.bottom - rect.top
+            if width > 300 and height > 300:
+                return rect.left, rect.top, width, height
+    except Exception:
+        pass
+    return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def _kind_label(cand) -> str:
+    kind = getattr(cand, "kind", "") or ""
+    if not kind:
+        if cand.font == "image":
+            kind = "image"
+        elif cand.font == "annotation":
+            kind = "annotation"
+        elif cand.font == "ocg":
+            kind = "ocg"
+        elif cand.font == "vector":
+            kind = "vector"
+        else:
+            kind = "text"
+    return {
+        "text": "文字",
+        "image": "图片",
+        "annotation": "注释",
+        "ocg": "图层",
+        "vector": "矢量",
+    }.get(kind, "水印")
 
 
 def rounded_rect(canvas: tk.Canvas, box, radius, fill, outline=None, width=1):
@@ -85,16 +217,18 @@ class Card(tk.Canvas):
                      self.outline, 1)
 
 
-class App(tk.Tk):
+class App(_TK_BASE):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-        win_w = min(1320, int(sw * 0.96))
-        win_h = min(900, int(sh * 0.95))
-        self.geometry(f"{win_w}x{win_h}")
-        self.minsize(min(1024, win_w), min(660, win_h))
+        work_x, work_y, work_w, work_h = _work_area(self)
+        frame_w, frame_h = 16, 40
+        win_w = min(1320, max(940, work_w - frame_w - 24))
+        win_h = min(900, max(520, work_h - frame_h - 16))
+        pos_x = work_x + max(0, (work_w - win_w - frame_w) // 2)
+        pos_y = work_y + max(0, (work_h - win_h - frame_h) // 2)
+        self.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.minsize(min(1000, win_w), min(520, win_h))
         self.configure(bg=TABLE)
 
         self.files: list[dict] = []
@@ -108,8 +242,11 @@ class App(tk.Tk):
         self._after_img = None       # 清理后图像
         self._pdf_page_size = (595.0, 842.0)
         self._split_drag = False
+        self.last_dir = ""
+        self._drop_ready = False
 
         self._build_ui()
+        self._setup_dnd()
 
     # ================= 界面 =================
 
@@ -131,7 +268,7 @@ class App(tk.Tk):
         tk.Label(title_row, text="PDF", bg=TABLE, fg=VERMILION,
                  font=_f(11, True)).pack(side="left", padx=(10, 0), pady=(12, 0))
         tk.Label(
-            title_row, text="把写进页面里的水印揭掉，正文和版式留在原处。",
+            title_row, text="拖入 PDF 自动识别文字、图片、图层与矢量水印，正文和版式留在原处。",
             bg=TABLE, fg=TEXT_MUTED, font=_f(10),
         ).pack(side="left", padx=(16, 0), pady=(12, 0))
 
@@ -147,6 +284,8 @@ class App(tk.Tk):
         self.summary_var = tk.StringVar(value="还没有添加文件")
         tk.Label(toolwrap, textvariable=self.summary_var, bg=TABLE,
                  fg=TEXT_MUTED, font=_f(10)).pack(side="right")
+        tk.Label(toolwrap, text="拖入 PDF 即可添加", bg=TABLE,
+                 fg=VERMILION, font=_f(9)).pack(side="right", padx=(0, 14))
 
         # ---- 主体：左两栏上下堆叠，右侧预览纵向贯通 ----
         body = tk.Frame(self, bg=TABLE)
@@ -164,23 +303,14 @@ class App(tk.Tk):
         foot = tk.Frame(self, bg=TABLE)
         foot.grid(row=3, column=0, sticky="ew", padx=30, pady=(10, 12))
 
-        self.out_var = tk.StringVar(value="")
-        outbox = tk.Frame(foot, bg=TABLE)
-        outbox.pack(side="left", fill="x", expand=True)
-        tk.Label(outbox, text="保存到", bg=TABLE, fg=TEXT_MUTED,
+        tk.Label(foot, text="保存方式", bg=TABLE, fg=TEXT_MUTED,
                  font=_f(10)).pack(side="left", padx=(0, 8))
-        self.out_entry = tk.Entry(
-            outbox, textvariable=self.out_var, font=_f(10), relief="flat",
-            bg=PAPER, fg=TEXT, insertbackground=TEXT,
-            highlightthickness=1, highlightbackground=LINE,
-            highlightcolor=INK,
-        )
-        self.out_entry.pack(side="left", fill="x", expand=True, padx=(10, 10), ipady=7)
-        self._pill_btn(outbox, "选择", self.choose_outdir, small=True)
+        tk.Label(foot, text="清理完成后选择保存地址", bg=TABLE, fg=TEXT,
+                 font=_f(10)).pack(side="left", padx=(0, 12))
 
         self.status_var = tk.StringVar(value="")
         tk.Label(foot, textvariable=self.status_var, bg=TABLE,
-                 fg=TEXT_MUTED, font=_f(9)).pack(side="left", padx=(14, 0))
+                 fg=TEXT_MUTED, font=_f(9)).pack(side="left", padx=(8, 0))
 
         self.clean_btn = tk.Label(
             foot, text="开始清理", bg=INK, fg=PAPER, font=_f(12, True),
@@ -239,6 +369,7 @@ class App(tk.Tk):
         card = Card(col, radius=14)
         card.pack(fill="both", expand=True)
         inner = tk.Frame(card, bg=PAPER)
+        self.queue_inner = inner
 
         self.file_list = tk.Listbox(
             inner, activestyle="none", borderwidth=0, highlightthickness=0,
@@ -248,6 +379,13 @@ class App(tk.Tk):
         self.file_list.pack(fill="both", expand=True, padx=(12, 8), pady=(10, 12))
         self.file_list.bind("<<ListboxSelect>>", self.on_file_select)
         self.file_list.bind("<Button-1>", self._on_file_click, add="+")
+
+        self.queue_hint = tk.Label(
+            inner, text="把 PDF 拖到这里\n或点击「添加文件」",
+            bg=PAPER, fg=TEXT_MUTED, font=_f(10), justify="center",
+        )
+        self.queue_hint.place(relx=0.5, rely=0.56, anchor="center")
+        self.queue_hint.lift()
 
         self._bind_card(card, inner)
 
@@ -297,7 +435,7 @@ class App(tk.Tk):
 
         self.info_label = tk.Label(
             inner, text="添加文件后自动检测每一页", bg=PAPER, fg=TEXT_MUTED,
-            font=_f(9), anchor="w", justify="left",
+            font=_f(9), anchor="w", justify="left", wraplength=300,
         )
         self.info_label.pack(fill="x", padx=12, pady=(2, 12))
 
@@ -421,8 +559,13 @@ class App(tk.Tk):
         sy = disp_h / page_h
         dash, gap = 5, 5
         lw = 1
+        idx = 0
         for report in self.files[self.active_file]["reports"]:
             for cand in report.candidates:
+                current_idx = idx
+                idx += 1
+                if not self.wm_selection.get((self.active_file, current_idx), True):
+                    continue
                 if cand.page_number != self.current_page or not cand.bbox:
                     continue
                 x0, y0, x1, y1 = cand.bbox
@@ -478,13 +621,21 @@ class App(tk.Tk):
 
     def _draw_empty_stage(self, w, h):
         cx, cy = w / 2, h / 2 - 10
+        if self._drop_ready:
+            title = "把 PDF 拖到这里"
+            subtitle = "松开鼠标即可导入，支持多个文件或文件夹"
+        else:
+            title = "还没有预览"
+            subtitle = "添加 PDF 后在这里对比原件与清理结果"
         self.stage.create_text(
-            cx, cy - 26, text="还没有预览", fill=TEXT_MUTED,
-            font=_f(13, True, display=True),
+            cx, cy - 26, text=title, fill=TEXT, font=_f(14, True, display=True),
         )
         self.stage.create_text(
-            cx, cy + 8, text="添加 PDF 后在这里对比原件与清理结果",
-            fill=TEXT_MUTED, font=_f(10),
+            cx, cy + 8, text=subtitle, fill=TEXT_MUTED, font=_f(10),
+        )
+        self.stage.create_text(
+            cx, cy + 34, text="清理完成后选择保存地址，原文件不会被改动",
+            fill=TEXT_MUTED, font=_f(9),
         )
 
     def _on_stage_down(self, event):
@@ -505,6 +656,8 @@ class App(tk.Tk):
     # ================= 行为 =================
 
     def add_files(self):
+        if self._busy:
+            return
         paths = filedialog.askopenfilenames(
             title="选择 PDF 文件（可多选）",
             filetypes=[("PDF 文件", "*.pdf")],
@@ -513,22 +666,92 @@ class App(tk.Tk):
             self._add_paths([Path(p) for p in paths])
 
     def import_folder(self):
+        if self._busy:
+            return
         folder = filedialog.askdirectory(title="选择包含 PDF 的文件夹")
         if not folder:
             return
-        paths = sorted(Path(folder).glob("*.pdf"))
+        paths = collect_pdf_paths([Path(folder)])
         if not paths:
             messagebox.showinfo("没有 PDF", "这个文件夹里没有找到 PDF 文件。")
             return
         self._add_paths(paths)
 
-    def _add_paths(self, paths):
-        existing = {str(it["path"].resolve()) for it in self.files}
-        new = [p for p in paths if str(p.resolve()) not in existing]
-        if not new:
+    # ---- 拖放 ----
+
+    def _setup_dnd(self):
+        if not _DND_AVAILABLE:
             return
-        if not self.out_var.get().strip():
-            self.out_var.set(str(new[0].parent / "无水印"))
+        if not hasattr(self, "drop_target_register"):
+            return
+        targets = [
+            self,
+            getattr(self, "file_list", None),
+            getattr(self, "wm_list", None),
+            getattr(self, "stage", None),
+            getattr(self, "stage_wrap", None),
+            getattr(self, "queue_inner", None),
+        ]
+        ok = False
+        for widget in targets:
+            if widget is None:
+                continue
+            try:
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_drop)
+                ok = True
+            except Exception:
+                continue
+        self._drop_ready = ok
+        self._update_queue_hint()
+
+    def _update_queue_hint(self):
+        if not hasattr(self, "queue_hint"):
+            return
+        if self._drop_ready:
+            text = "把 PDF 拖到这里\n或点击「添加文件」"
+        else:
+            text = "点击「添加文件」\n导入 PDF"
+        self.queue_hint.configure(text=text)
+
+    def _on_drop(self, event):
+        action = getattr(event, "action", "copy")
+        if self._busy:
+            self.status_var.set("正在清理，请稍候再拖入 PDF")
+            return action
+        raw_paths = parse_drop_data(getattr(event, "data", "") or "")
+        if not raw_paths:
+            try:
+                raw_paths = [Path(p) for p in self.tk.splitlist(event.data)]
+            except Exception:
+                raw_paths = []
+        files = collect_pdf_paths(raw_paths)
+        if not files:
+            messagebox.showinfo("没有 PDF", "拖入的内容里没有找到 PDF 文件。")
+            return action
+        self.status_var.set(f"已拖入 {len(files)} 个文件，正在检测…")
+        self._add_paths(files)
+        return action
+
+    def _add_paths(self, paths):
+        if self._busy:
+            return
+        existing = {str(it["path"].resolve()) for it in self.files}
+        new = []
+        for path in paths:
+            try:
+                resolved = str(Path(path).resolve())
+            except OSError:
+                resolved = str(path)
+            if resolved in existing:
+                continue
+            existing.add(resolved)
+            new.append(Path(path))
+        if not new:
+            self.status_var.set("这些文件已经在队列中")
+            return
+        if not self.last_dir:
+            self.last_dir = str(new[0].parent)
 
         entries = []
         for path in new:
@@ -559,13 +782,26 @@ class App(tk.Tk):
         if self.active_file is not None:
             self._load_preview(self.active_file)
         total = self._total_wm()
-        self.status_var.set(f"检测完成，共 {len(self.files)} 个文件、{total} 处水印")
+        pending = sum(1 for it in self.files if it["status"] == "pending")
+        if pending:
+            self.status_var.set(f"正在检测，剩余 {pending} 个文件…")
+        elif total:
+            self.status_var.set(f"检测完成，共 {len(self.files)} 个文件、{total} 处候选水印")
+        else:
+            self.status_var.set(f"检测完成，{len(self.files)} 个文件未识别到可移除的水印")
         self._set_clean_enabled(total > 0)
 
     def _total_wm(self) -> int:
         return sum(len(r.candidates) for it in self.files for r in it["reports"])
 
     def _refresh_all(self):
+        if hasattr(self, "queue_hint"):
+            if self.files:
+                self.queue_hint.place_forget()
+            else:
+                self.queue_hint.place(relx=0.5, rely=0.56, anchor="center")
+                self.queue_hint.lift()
+
         # 文件队列
         self.file_list.delete(0, "end")
         for i, it in enumerate(self.files):
@@ -586,12 +822,13 @@ class App(tk.Tk):
         checked = sum(1 for i in range(len(self.files)) if self.selection.get(i, True))
         total = self._total_wm()
         if self.files:
-            self.summary_var.set(f"{len(self.files)} 个文件 · 已选 {checked} · {total} 处水印")
+            self.summary_var.set(f"{len(self.files)} 个文件 · 已选 {checked} · {total} 处候选")
         else:
             self.summary_var.set("还没有添加文件")
 
         # 水印清单
         self._rebuild_wm()
+        self._refresh_info()
 
     def _rebuild_wm(self):
         self.wm_list.delete(0, "end")
@@ -601,9 +838,12 @@ class App(tk.Tk):
         for report in self.files[self.active_file]["reports"]:
             for cand in report.candidates:
                 mark = "☑" if self.wm_selection.get((self.active_file, idx), True) else "☐"
+                label = (cand.text or "(无文本)").replace("\n", " ").strip()
+                if len(label) > 18:
+                    label = label[:17] + "…"
                 self.wm_list.insert(
                     "end",
-                    f"{mark}  第{cand.page_number}页   {cand.text or '(无文本)'}",
+                    f"{mark}  第{cand.page_number}页 [{_kind_label(cand)}] {label}",
                 )
                 idx += 1
 
@@ -617,31 +857,36 @@ class App(tk.Tk):
             return
         cands = [c for r in it["reports"] for c in r.candidates]
         if not cands:
+            notes = []
+            for report in it["reports"]:
+                if report.note and report.note not in notes:
+                    notes.append(report.note)
+            detail = "；".join(notes[:2])
+            if detail:
+                text = f"未识别到可清理的水印对象。\n{detail}"
+            else:
+                text = "未识别到可清理的水印对象。\n若水印已合成进扫描图像素，无法按对象无损移除。"
             self.info_label.configure(
-                text="没有识别到文字水印。若水印是图片或扫描件，本工具不适用。"
+                text=text
             )
             return
         if idx is None:
             pages = len(it["reports"])
             self.info_label.configure(
-                text=f"{pages} 页里共 {len(cands)} 处，默认全部清理。"
+                text=f"{pages} 页里共 {len(cands)} 处候选，默认全部清理。\n"
+                     "可逐项取消；清理完成后选择保存地址。"
             )
             return
         c = cands[idx]
-        c = cands[idx]
-        if c.font == "image":
-            self.info_label.configure(
-                text=f"第{c.page_number}页 · 图片水印 · " + "、".join(c.reasons)
-            )
-        elif c.font == "annotation":
-            self.info_label.configure(
-                text=f"第{c.page_number}页 · 注释水印 · " + "、".join(c.reasons)
-            )
-        else:
-            self.info_label.configure(
-                text=f"第{c.page_number}页 · {c.color_hex} · 透明度{c.opacity:.2f} · "
-                     f"字号{c.size:.0f} · 旋转{c.rotation:.0f}°"
-            )
+        detail = "、".join(c.reasons) if c.reasons else (
+            f"{c.color_hex} · 透明度{c.opacity:.2f} · 字号{c.size:.0f} · 旋转{c.rotation:.0f}°"
+        )
+        label = (c.text or "(无文本)").replace("\n", " ").strip()
+        if len(label) > 24:
+            label = label[:23] + "…"
+        self.info_label.configure(
+            text=f"第{c.page_number}页 · {_kind_label(c)}水印：{label}\n{detail}"
+        )
 
     def _load_preview(self, idx: int):
         it = self.files[idx]
@@ -664,22 +909,29 @@ class App(tk.Tk):
                 "RGB", (pix_b.width, pix_b.height), pix_b.samples
             )
             targets = []
+            cand_index = 0
             for r in it["reports"]:
                 for c in r.candidates:
+                    current_index = cand_index
+                    cand_index += 1
                     if c.page_number != self.current_page:
                         continue
-                    targets.extend(
-                        (c.page_number, s, e) for s, e in c.all_blocks()
-                    )
+                    if not self.wm_selection.get((idx, current_index), True):
+                        continue
+                    targets.extend(c.targets())
             if targets:
-                import tempfile
-
-                tmp = Path(tempfile.gettempdir()) / "_wm_clean_preview.pdf"
-                wm_core.remove_watermarks(it["path"], tmp, targets)
-                pix_a = wm_core.render_page(tmp, self.current_page, 110)
-                self._after_img = Image.frombytes(
-                    "RGB", (pix_a.width, pix_a.height), pix_a.samples
-                )
+                tmp = Path(tempfile.gettempdir()) / f"_wm_clean_preview_{id(self)}.pdf"
+                try:
+                    wm_core.remove_watermarks(it["path"], tmp, targets)
+                    pix_a = wm_core.render_page(tmp, self.current_page, 110)
+                    self._after_img = Image.frombytes(
+                        "RGB", (pix_a.width, pix_a.height), pix_a.samples
+                    )
+                finally:
+                    try:
+                        tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
             else:
                 self._after_img = self._before_img.copy()
         except Exception:
@@ -694,10 +946,18 @@ class App(tk.Tk):
         if self.active_file is None:
             return
         it = self.files[self.active_file]
-        boxes = [
-            c.bbox for r in it["reports"] for c in r.candidates
-            if c.page_number == self.current_page and c.bbox
-        ]
+        boxes = []
+        cand_index = 0
+        for r in it["reports"]:
+            for c in r.candidates:
+                current_index = cand_index
+                cand_index += 1
+                if (
+                    c.page_number == self.current_page
+                    and c.bbox
+                    and self.wm_selection.get((self.active_file, current_index), True)
+                ):
+                    boxes.append(c.bbox)
         if not boxes or self._before_img is None:
             return
         centers = [(b[0] + b[2]) / 2 for b in boxes]
@@ -777,6 +1037,8 @@ class App(tk.Tk):
         self._load_preview(self.active_file)
 
     def remove_selected(self):
+        if self._busy:
+            return
         sel = list(self.file_list.curselection())
         if not sel:
             messagebox.showinfo("未选择", "请先在队列中选中要移除的文件。")
@@ -791,6 +1053,8 @@ class App(tk.Tk):
         self._set_clean_enabled(self._total_wm() > 0)
 
     def clear_files(self):
+        if self._busy:
+            return
         if not self.files:
             return
         if not messagebox.askyesno("清空", "确定清空文件队列吗？"):
@@ -799,7 +1063,6 @@ class App(tk.Tk):
         self.selection.clear()
         self.wm_selection.clear()
         self.active_file = None
-        self.out_var.set("")
         self._before_img = self._after_img = None
         self._refresh_all()
         self._draw_stage()
@@ -807,19 +1070,10 @@ class App(tk.Tk):
         self._set_clean_enabled(False)
         self.status_var.set("")
 
-    def choose_outdir(self):
-        folder = filedialog.askdirectory(title="选择保存目录")
-        if folder:
-            self.out_var.set(folder)
-
     # ---- 清理 ----
 
     def clean(self):
         if self._busy or not self._clean_ready:
-            return
-        outdir = self.out_var.get().strip()
-        if not outdir:
-            messagebox.showinfo("先选保存位置", "请指定清理后文件的保存目录。")
             return
         jobs = []
         for i, it in enumerate(self.files):
@@ -830,9 +1084,7 @@ class App(tk.Tk):
             for j, c in enumerate(cands):
                 if not self.wm_selection.get((i, j), True):
                     continue
-                targets.extend(
-                    (c.page_number, s, e) for s, e in c.all_blocks()
-                )
+                targets.extend(c.targets())
             if targets:
                 jobs.append((i, it, targets))
         if not jobs:
@@ -845,41 +1097,154 @@ class App(tk.Tk):
         self.update_idletasks()
 
         def worker():
-            results = []
-            for i, it, targets in jobs:
+            tmpdir = Path(tempfile.mkdtemp(prefix="pdf_wm_clean_"))
+            staged = []
+            for n, (i, it, targets) in enumerate(jobs):
                 src = it["path"]
-                dst = Path(outdir) / f"{src.stem}_无水印.pdf"
-                n = 1
-                while dst.exists() and n < 1000:
-                    dst = Path(outdir) / f"{src.stem}_无水印_{n}.pdf"
-                    n += 1
+                tmp = tmpdir / f"job_{n}.pdf"
                 try:
-                    Path(outdir).mkdir(parents=True, exist_ok=True)
-                    removed, _ = wm_core.remove_watermarks(src, dst, targets)
-                    results.append((src.name, removed, ""))
+                    removed, _ = wm_core.remove_watermarks(src, tmp, targets)
+                    if removed > 0 and tmp.exists():
+                        staged.append(
+                            {"index": i, "src": src, "tmp": tmp, "removed": removed, "error": ""}
+                        )
+                    else:
+                        staged.append(
+                            {"index": i, "src": src, "tmp": None, "removed": 0,
+                             "error": "目标已被跳过，未删除任何内容"}
+                        )
                 except Exception as exc:
-                    results.append((src.name, 0, str(exc)))
-            self.after(0, self._on_done, results, outdir)
+                    staged.append(
+                        {"index": i, "src": src, "tmp": None, "removed": 0, "error": str(exc)}
+                    )
+            self.after(0, self._on_staged, staged, tmpdir)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _on_done(self, results, outdir):
-        self._busy = False
-        ok = sum(1 for _, r, _ in results if r > 0)
-        removed = sum(r for _, r, _ in results)
-        failed = [(n, e) for n, r, e in results if r == 0]
-        for i, it in enumerate(self.files):
-            for name, r, _ in results:
-                if r > 0 and it["path"].name == name:
-                    it["status"] = "done"
-        self._refresh_all()
-        self._set_clean_enabled(self._total_wm() > 0)
+    def _on_staged(self, staged, tmpdir: Path):
+        try:
+            ok_jobs = [
+                s for s in staged
+                if s.get("tmp") is not None and s["removed"] > 0 and Path(s["tmp"]).exists()
+            ]
+            failed = [s for s in staged if s not in ok_jobs]
+            if not ok_jobs:
+                detail = "\n".join(
+                    f"{s['src'].name}：{s['error'] or '未删除任何内容'}" for s in failed[:8]
+                )
+                messagebox.showerror(
+                    "清理失败", "没有生成可保存的文件。\n\n" + detail, parent=self
+                )
+                self.status_var.set("清理失败，未写入任何文件")
+                return
 
-        lines = [f"清理了 {ok} 个文件，共 {removed} 处水印。", "", f"保存在：{outdir}"]
-        if failed:
-            lines += ["", "未处理："] + [f"  {n}：{e}" for n, e in failed[:10]]
-        messagebox.showinfo("完成", "\n".join(lines))
-        self.status_var.set(f"完成：{ok} 个文件，{removed} 处水印")
+            saved: list[tuple[dict, Path]] = []
+            if len(ok_jobs) == 1:
+                job = ok_jobs[0]
+                initialdir = self.last_dir or str(job["src"].parent)
+                while True:
+                    chosen = filedialog.asksaveasfilename(
+                        parent=self,
+                        title="保存清理后的 PDF",
+                        defaultextension=".pdf",
+                        filetypes=[("PDF 文件", "*.pdf")],
+                        initialdir=initialdir,
+                        initialfile=f"{job['src'].stem}_无水印.pdf",
+                        confirmoverwrite=True,
+                    )
+                    if not chosen:
+                        self.status_var.set("已取消保存，原文件未改动")
+                        return
+                    dst = Path(chosen)
+                    if dst.suffix.lower() != ".pdf":
+                        dst = dst.with_suffix(".pdf")
+                    if dst.resolve() == job["src"].resolve():
+                        messagebox.showerror(
+                            "不能覆盖原文件",
+                            "请换一个文件名或文件夹；原 PDF 不会被覆盖。",
+                            parent=self,
+                        )
+                        initialdir = str(dst.parent)
+                        continue
+                    try:
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copyfile(job["tmp"], dst)
+                    except Exception as exc:
+                        messagebox.showerror(
+                            "保存失败", f"无法保存到：\n{dst}\n\n{exc}", parent=self
+                        )
+                        return
+                    saved.append((job, dst))
+                    self.last_dir = str(dst.parent)
+                    break
+            else:
+                initialdir = self.last_dir or str(ok_jobs[0]["src"].parent)
+                folder = filedialog.askdirectory(
+                    parent=self,
+                    title=f"选择保存文件夹（{len(ok_jobs)} 个清理后的 PDF）",
+                    initialdir=initialdir,
+                    mustexist=True,
+                )
+                if not folder:
+                    self.status_var.set("已取消保存，原文件未改动")
+                    return
+                outdir = Path(folder)
+                try:
+                    outdir.mkdir(parents=True, exist_ok=True)
+                except Exception as exc:
+                    messagebox.showerror(
+                        "保存失败", f"无法创建文件夹：\n{outdir}\n\n{exc}", parent=self
+                    )
+                    return
+                self.last_dir = str(outdir)
+                for job in ok_jobs:
+                    dst = outdir / f"{job['src'].stem}_无水印.pdf"
+                    n = 2
+                    while dst.exists():
+                        dst = outdir / f"{job['src'].stem}_无水印_{n}.pdf"
+                        n += 1
+                    try:
+                        shutil.copyfile(job["tmp"], dst)
+                    except Exception as exc:
+                        failed.append(
+                            {"src": job["src"], "error": f"保存失败：{exc}", "tmp": None, "removed": 0}
+                        )
+                        continue
+                    saved.append((job, dst))
+
+            if not saved:
+                messagebox.showerror("保存失败", "清理已完成，但所有文件都未能保存。", parent=self)
+                self.status_var.set("保存失败，未写入任何文件")
+                return
+
+            for job, _dst in saved:
+                idx = job["index"]
+                if 0 <= idx < len(self.files) and self.files[idx]["path"] == job["src"]:
+                    self.files[idx]["status"] = "done"
+            self._refresh_all()
+
+            total_removed = sum(job["removed"] for job, _ in saved)
+            if len(saved) == 1:
+                where = str(saved[0][1])
+                lines = [f"已保存 1 个文件，共清理 {total_removed} 处水印。", "", f"保存位置：{where}"]
+            else:
+                where = str(Path(saved[0][1]).parent)
+                lines = [
+                    f"已保存 {len(saved)} 个文件，共清理 {total_removed} 处水印。",
+                    "",
+                    f"保存文件夹：{where}",
+                ]
+            if failed:
+                lines += ["", "未保存："] + [
+                    f"  {s['src'].name}：{s.get('error') or '未删除任何内容'}"
+                    for s in failed[:10]
+                ]
+            messagebox.showinfo("完成", "\n".join(lines), parent=self)
+            self.status_var.set(f"完成：已保存 {len(saved)} 个文件，清理 {total_removed} 处水印")
+        finally:
+            self._busy = False
+            self._set_clean_enabled(self._total_wm() > 0)
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 def run_cli(argv: list[str]) -> int:
@@ -887,7 +1252,8 @@ def run_cli(argv: list[str]) -> int:
     import argparse
 
     parser = argparse.ArgumentParser(
-        prog="PDF水印清理", description="清除 PDF 内容流中的文字水印"
+        prog="PDF水印清理",
+        description="清除 PDF 中的文字、图片、注释、图层、矢量及嵌入对象水印",
     )
     parser.add_argument("--cli", action="store_true")
     parser.add_argument("input", nargs="?")
@@ -906,9 +1272,7 @@ def run_cli(argv: list[str]) -> int:
         targets = []
         for r in reports:
             for c in r.candidates:
-                targets.extend(
-                    (c.page_number, s, e) for s, e in c.all_blocks()
-                )
+                targets.extend(c.targets())
         target.parent.mkdir(parents=True, exist_ok=True)
         if not targets:
             import shutil
