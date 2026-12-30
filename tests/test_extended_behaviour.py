@@ -12,6 +12,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import wm_core
 from pdf_watermark_cleaner import (
+    _shorten_name,
     collect_pdf_paths,
     parse_drop_data,
     run_cli,
@@ -301,6 +302,136 @@ class ExtendedWatermarkTests(unittest.TestCase):
         with pymupdf.open(output) as result:
             self.assertNotIn("DARK DIAGONAL", result[0].get_text())
             self.assertIn("Body text stays in the output.", result[0].get_text())
+
+    def test_show_matrix_reset_before_et_keeps_diagonal_rotation_and_bbox(self):
+        """水印块在 ET 前用单位矩阵重置 Tm 时，应按绘制瞬间矩阵计算角度和位置。"""
+        path, doc, page = self.body_page("matrix-reset-base.pdf")
+        doc.save(path)
+        doc.close()
+
+        doc = pymupdf.open(path)
+        page = doc[0]
+        raw = (
+            b"\nq\nBT\n/helv 40 Tf\n0.90 0.90 0.90 rg\n"
+            b"0.70711 0.70711 -0.70711 0.70711 120 320 Tm\n(WATER)Tj\n"
+            b"1 0 0 1 0 0 Tm\n"
+            b"0.70711 0.70711 -0.70711 0.70711 215 415 Tm\n(MARK)Tj\n"
+            b"1 0 0 1 0 0 Tm\nET\nQ\n"
+        )
+        xref = page.get_contents()[0]
+        doc.update_stream(xref, page.read_contents() + raw)
+        modified = self.root / "matrix-reset.pdf"
+        doc.save(modified)
+        doc.close()
+
+        candidates = wm_core.analyze_document(modified)[0].candidates
+        self.assertGreaterEqual(len(candidates), 1)
+        candidate = next(c for c in candidates if c.size >= 30)
+        self.assertAlmostEqual(abs(candidate.rotation), 45.0, delta=1.5)
+        self.assertIsNotNone(candidate.bbox)
+        width = candidate.bbox[2] - candidate.bbox[0]
+        height = candidate.bbox[3] - candidate.bbox[1]
+        self.assertGreater(width, 120)
+        self.assertGreater(height, 120)
+
+        output = self.root / "matrix-reset-clean.pdf"
+        removed, _ = wm_core.remove_watermarks(modified, output, self.targets_for(modified))
+        self.assertGreaterEqual(removed, 1)
+        with pymupdf.open(output) as result:
+            text = result[0].get_text()
+            self.assertIn("Body text stays in the output.", text)
+            self.assertNotIn("WATER", text)
+            self.assertNotIn("MARK", text)
+
+    def test_font_decoder_handles_ucs2_and_tounicode(self):
+        sample = "上海机动车检测认证技术研究中心有限公司YUfeng"
+        decoder = wm_core._FontDecoder("ucs2")
+        self.assertEqual(decoder.decode(sample.encode("utf-16-be")), sample)
+
+        cmap = b"""
+        /CIDInit /ProcSet findresource begin
+        1 begincodespacerange
+        <0000> <FFFF>
+        endcodespacerange
+        2 beginbfchar
+        <0003> <4E0A>
+        <0004> <6D77>
+        endbfchar
+        1 beginbfrange
+        <0010> <0012> <673A>
+        endbfrange
+        end
+        """
+        mapping = wm_core._parse_tounicode_cmap(cmap)
+        self.assertEqual(mapping[0x0003], "上")
+        self.assertEqual(mapping[0x0004], "海")
+        self.assertEqual(mapping[0x0010], "机")
+        # bfrange 的目标码点按偏移连续递增
+        self.assertEqual(mapping[0x0011], chr(0x673B))
+        self.assertEqual(mapping[0x0012], chr(0x673C))
+        cmap_decoder = wm_core._FontDecoder("cmap", mapping, 2)
+        self.assertEqual(
+            cmap_decoder.decode(bytes.fromhex("00030004001000110012")),
+            "上海机" + chr(0x673B) + chr(0x673C),
+        )
+
+    def test_repeated_body_phrases_are_not_tiled_watermarks(self):
+        path = self.root / "tiled-body-phrases.pdf"
+        doc = pymupdf.open()
+        page = doc.new_page(width=595, height=842)
+        page.insert_text(
+            (70, 80), "这是正常的正文内容用于确定正文字号大小并占满一行。",
+            fontsize=15.9, fontname="china-s",
+        )
+        page.insert_text((383, 180), "重点专项", fontsize=22, fontname="china-s")
+        page.insert_text((288, 300), "重点专项", fontsize=15.9, fontname="china-s")
+        page.insert_text((288, 370), "重点专项", fontsize=15.9, fontname="china-s")
+        for x in (70, 250):
+            for y in (200, 360, 520, 680):
+                page.insert_text((x, y), "仪器仪表", fontsize=15.9, fontname="china-s")
+        doc.save(path)
+        doc.close()
+
+        candidates = wm_core.analyze_document(path)[0].candidates
+        self.assertEqual(candidates, [])
+
+    def test_shorten_name_keeps_extension_and_ellipsis(self):
+        name = "“国家质量基础设施体系”重点专项2026年度项目申报指南形式审查条件要求.pdf"
+        shortened = _shorten_name(name, 42)
+        self.assertIn("…", shortened)
+        self.assertTrue(shortened.endswith(".pdf"))
+        self.assertLessEqual(len(shortened), len(name))
+
+    def test_trace_pairing_prefers_decoded_text_over_trace_order(self):
+        def make_item(text, start, end):
+            return wm_core._TextItem(
+                page_number=1, start=start, end=end, source_xref=0,
+                text=text, bbox=(0.0, 0.0, 10.0, 10.0), size=15.9,
+                color=(0.0, 0.0, 0.0), opacity=1.0, rotation=0.0, font="FT8",
+            )
+
+        def make_trace(text, box):
+            norm = wm_core._PUNCT_RE.sub("", text).casefold()
+            return wm_core._Trace(
+                text=text, bbox=box, size=15.9, color=(0.0, 0.0, 0.0),
+                opacity=1.0, dir=(1.0, 0.0), layer="", angle=0.0,
+                norm=norm, has_word=any(ch.isalnum() for ch in text),
+            )
+
+        items = [make_item("仪器仪表", 100, 140), make_item("研究内容", 200, 240)]
+        traces = [
+            make_trace(f"其他内容{index}", (0.0, 0.0, 10.0, 10.0))
+            for index in range(20)
+        ]
+        target_a = make_trace("仪器仪表", (300.0, 100.0, 360.0, 112.0))
+        target_b = make_trace("研究内容", (400.0, 100.0, 460.0, 112.0))
+        traces.extend([target_a, target_b])
+
+        wm_core._pair_text_traces(items, traces)
+        self.assertEqual(items[0].text, "仪器仪表")
+        self.assertEqual(items[0].bbox, (300.0, 100.0, 360.0, 112.0))
+        self.assertEqual(items[1].text, "研究内容")
+        self.assertEqual(items[1].bbox, (400.0, 100.0, 460.0, 112.0))
 
 
 class DropHelperTests(unittest.TestCase):

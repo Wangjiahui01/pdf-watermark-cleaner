@@ -221,6 +221,14 @@ def _overlap_area(a, b) -> float:
     return max(0.0, w) * max(0.0, h)
 
 
+def _text_advance_em(text: str) -> float:
+    """按全角/半角估算一行文字的前进宽度（单位 em）。"""
+    total = 0.0
+    for ch in text:
+        total += 1.0 if ord(ch) >= 0x2E80 else 0.56
+    return max(0.6, total)
+
+
 def _decode_pdf_bytes(data: bytes) -> str:
     if not isinstance(data, (bytes, bytearray)):
         return ""
@@ -232,6 +240,164 @@ def _decode_pdf_bytes(data: bytes) -> str:
     else:
         text = raw.decode("cp1252", "ignore")
     return "".join(ch if ch.isprintable() else " " for ch in text).strip()
+
+
+def _decode_utf16_hex(hex_text: str) -> str:
+    if len(hex_text) % 2:
+        hex_text += "0"
+    try:
+        raw = bytes.fromhex(hex_text)
+    except Exception:
+        return ""
+    if not raw:
+        return ""
+    if len(raw) % 2 == 0:
+        try:
+            text = raw.decode("utf-16-be")
+        except Exception:
+            text = ""
+        if text and all(ch.isprintable() or ch == "\x00" for ch in text):
+            return text.replace("\x00", "")
+    return raw.decode("latin-1", "ignore")
+
+
+def _parse_tounicode_cmap(data: bytes) -> dict[int, str]:
+    """解析字体的 /ToUnicode CMap（bfchar / bfrange）。"""
+    text = data.decode("latin-1", "ignore")
+    mapping: dict[int, str] = {}
+    for block in re.findall(r"beginbfchar(.*?)endbfchar", text, re.S):
+        for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            try:
+                mapping[int(src, 16)] = _decode_utf16_hex(dst)
+            except Exception:
+                continue
+    entry_re = re.compile(
+        r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(?:<([0-9A-Fa-f]+)>|\[(.*?)\])",
+        re.S,
+    )
+    for block in re.findall(r"beginbfrange(.*?)endbfrange", text, re.S):
+        for m in entry_re.finditer(block):
+            try:
+                lo, hi = int(m.group(1), 16), int(m.group(2), 16)
+            except ValueError:
+                continue
+            if hi < lo:
+                continue
+            if m.group(3):
+                dst_hex = m.group(3)
+                if len(dst_hex) % 2:
+                    dst_hex += "0"
+                try:
+                    base_raw = bytes.fromhex(dst_hex)
+                except Exception:
+                    continue
+                if not base_raw:
+                    continue
+                width = len(base_raw)
+                base_val = int.from_bytes(base_raw, "big")
+                for offset in range(min(hi - lo + 1, 65536)):
+                    try:
+                        val_hex = (base_val + offset).to_bytes(width, "big").hex()
+                    except OverflowError:
+                        break
+                    mapping[lo + offset] = _decode_utf16_hex(val_hex)
+            elif m.group(4):
+                items = re.findall(r"<([0-9A-Fa-f]+)>", m.group(4))
+                for offset, item in enumerate(items):
+                    if lo + offset > hi:
+                        break
+                    mapping[lo + offset] = _decode_utf16_hex(item)
+    return mapping
+
+
+class _FontDecoder:
+    """把文字绘制指令里的原始字符串按字体编码还原为 Unicode。"""
+
+    def __init__(
+        self,
+        kind: str = "generic",
+        mapping: dict[int, str] | None = None,
+        code_bytes: int = 1,
+    ):
+        self.kind = kind
+        self.mapping = mapping
+        self.code_bytes = code_bytes
+
+    def decode(self, raw: bytes) -> str:
+        if not raw:
+            return ""
+        if self.kind == "ucs2":
+            if len(raw) % 2:
+                raw = raw[:-1]
+            text = raw.decode("utf-16-be", "ignore").replace("\x00", "")
+            return "".join(ch if ch.isprintable() else " " for ch in text).strip()
+        if self.mapping:
+            step = max(1, self.code_bytes)
+            chars = []
+            for i in range(0, len(raw) - step + 1, step):
+                code = int.from_bytes(raw[i : i + step], "big") if step > 1 else raw[i]
+                piece = self.mapping.get(code)
+                if piece:
+                    chars.append(piece)
+            if chars:
+                return "".join(chars).strip()
+        return _decode_pdf_bytes(raw)
+
+
+def _build_font_decoder(doc, xref: int) -> _FontDecoder:
+    try:
+        obj = _parse_pdf_obj(doc.xref_object(xref).encode("latin-1", "replace"))
+    except Exception:
+        obj = None
+    if not isinstance(obj, dict):
+        return _FontDecoder()
+    subtype = obj.get("Subtype")
+    encoding = obj.get("Encoding")
+    encoding_name = encoding if isinstance(encoding, str) else ""
+    upper_enc = encoding_name.upper()
+    is_type0 = subtype == "Type0"
+    mapping = None
+    code_bytes = 2 if is_type0 else 1
+    tu = obj.get("ToUnicode")
+    if isinstance(tu, tuple) and len(tu) == 2 and tu[0] == "ref":
+        try:
+            cmap_data = doc.xref_stream(int(tu[1]))
+            if isinstance(cmap_data, str):
+                cmap_data = cmap_data.encode("latin-1", "replace")
+            if cmap_data:
+                mapping = _parse_tounicode_cmap(cmap_data) or None
+        except Exception:
+            mapping = None
+    if is_type0 and ("UCS2" in upper_enc or "UTF16" in upper_enc):
+        return _FontDecoder("ucs2")
+    if mapping:
+        return _FontDecoder("cmap", mapping, code_bytes)
+    return _FontDecoder()
+
+
+def _font_decoder_for(doc, res, font_name: str, cache: dict[int, _FontDecoder]) -> _FontDecoder:
+    if not font_name or not isinstance(res, dict):
+        return _FontDecoder()
+    font_dict = None
+    raw = res.get("Font")
+    if isinstance(raw, tuple) and len(raw) == 2 and raw[0] == "ref":
+        try:
+            parsed = _parse_pdf_obj(doc.xref_object(int(raw[1])).encode("latin-1", "replace"))
+            if isinstance(parsed, dict):
+                font_dict = parsed
+        except Exception:
+            font_dict = None
+    elif isinstance(raw, dict):
+        font_dict = raw
+    if not isinstance(font_dict, dict):
+        return _FontDecoder()
+    entry = font_dict.get(font_name)
+    if not (isinstance(entry, tuple) and len(entry) == 2 and entry[0] == "ref"):
+        return _FontDecoder()
+    xref = int(entry[1])
+    if xref not in cache:
+        cache[xref] = _build_font_decoder(doc, xref)
+    return cache[xref]
 
 
 # ---------------------------------------------------------------
@@ -650,6 +816,7 @@ class _Walker:
         self.vectors: list[_VectorItem] = []
         self._xobj_cache: dict[int, dict] = {}
         self._walked_patterns: set[int] = set()
+        self._font_decoders: dict[int, _FontDecoder] = {}
         self.order = 0
         self.light_threshold = 0.60
         self.opacity_threshold = 0.85
@@ -890,8 +1057,7 @@ class _Walker:
 
         in_text = False
         bt_start = 0
-        text_show_count = 0
-        text_bytes = bytearray()
+        text_shows: list[dict] = []
         tm = tlm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 
         def page_point(x, y, ctm):
@@ -908,13 +1074,34 @@ class _Walker:
             path_curves = 0
             path_subpaths = 0
 
-        def append_show_bytes(value):
+        def show_payload(value) -> bytes:
             if isinstance(value, (bytes, bytearray)):
-                text_bytes.extend(value)
-            elif isinstance(value, list):
-                for el in value:
-                    if isinstance(el, (bytes, bytearray)):
-                        text_bytes.extend(el)
+                return bytes(value)
+            if isinstance(value, list):
+                return b"".join(
+                    bytes(el) for el in value if isinstance(el, (bytes, bytearray))
+                )
+            return b""
+
+        def record_show(value):
+            if not in_text:
+                return
+            text_shows.append(
+                {
+                    "bytes": show_payload(value),
+                    "tm": tm,
+                    "ctm": state["ctm"],
+                    "font": state["font"],
+                    "font_size": float(state["font_size"]),
+                    "hscale": float(state["hscale"]) or 1.0,
+                    "rise": float(state["rise"]),
+                    "render": int(state["render"]),
+                    "ca": state["ca"],
+                    "CA": state["CA"],
+                    "fill": state["fill"],
+                    "stroke": state["stroke"],
+                }
+            )
 
         for op in ops:
             name = op.name
@@ -1057,63 +1244,96 @@ class _Walker:
             if name == "BT":
                 in_text = True
                 bt_start = op.start
-                text_show_count = 0
-                text_bytes = bytearray()
+                text_shows = []
                 tm = tlm = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
                 continue
             if name == "ET":
-                if in_text and text_show_count > 0 and state["font_size"] > 0:
-                    render = int(state["render"])
-                    if render not in (3, 7):
-                        size = float(state["font_size"])
-                        hscale = float(state["hscale"]) or 1.0
-                        ts = (size * hscale, 0.0, 0.0, size, 0.0, float(state["rise"]))
-                        trm = _mat_mul(state["ctm"], _mat_mul(tm, ts))
+                if in_text and text_shows:
+                    visible = [
+                        s
+                        for s in text_shows
+                        if s["font_size"] > 0 and s["render"] not in (3, 7) and s["bytes"]
+                    ]
+                    if visible:
+                        primary = max(visible, key=lambda s: len(s["bytes"]))
+                        render = int(primary["render"])
+                        size = float(primary["font_size"])
+                        hscale = float(primary["hscale"]) or 1.0
+                        ts = (size * hscale, 0.0, 0.0, size, 0.0, float(primary["rise"]))
+                        trm = _mat_mul(primary["ctm"], _mat_mul(primary["tm"], ts))
                         rot = math.degrees(math.atan2(trm[1], trm[0]))
                         eff_size = math.hypot(trm[2], trm[3]) or size
                         fill_part = render in (0, 2, 4, 6)
                         stroke_part = render in (1, 2, 5, 6)
                         if fill_part and stroke_part:
-                            color = state["fill"]
-                            alpha = min(state["ca"], state["CA"])
+                            color = primary["fill"]
+                            alpha = min(primary["ca"], primary["CA"])
                         elif fill_part:
-                            color = state["fill"]
-                            alpha = state["ca"]
+                            color = primary["fill"]
+                            alpha = primary["ca"]
                         else:
-                            color = state["stroke"]
-                            alpha = state["CA"]
-                        decoded = _decode_pdf_bytes(bytes(text_bytes))
-                        raw_len = max(1, len(text_bytes))
-                        adv = max(1.0, (len(decoded) or raw_len) * 0.55 * hscale)
-                        corners = [
-                            page_point(0.0, -0.22, trm),
-                            page_point(adv, -0.22, trm),
-                            page_point(adv, 0.92, trm),
-                            page_point(0.0, 0.92, trm),
-                        ]
-                        self.texts.append(
-                            _TextItem(
-                                page_number=self.page_number,
-                                start=bt_start,
-                                end=op.end,
-                                source_xref=source_xref,
-                                text=decoded,
-                                bbox=_bbox_of(corners),
-                                size=eff_size,
-                                color=_clamp_rgb(color),
-                                opacity=max(0.0, min(1.0, alpha)),
-                                rotation=round(_angle_norm(rot), 1),
-                                font=str(state["font"]),
-                                ocgs=tuple(active),
-                                tiling=in_pattern,
-                                order=self.order,
+                            color = primary["stroke"]
+                            alpha = primary["CA"]
+                        pieces = []
+                        box = None
+                        for show in visible:
+                            raw_show = show["bytes"]
+                            decoder = _font_decoder_for(
+                                self.doc, res, show["font"], self._font_decoders
                             )
-                        )
-                        self.order += 1
-                        mark_other()
+                            piece = decoder.decode(raw_show)
+                            pieces.append(piece)
+                            s_size = float(show["font_size"])
+                            s_hscale = float(show["hscale"]) or 1.0
+                            s_ts = (
+                                s_size * s_hscale,
+                                0.0,
+                                0.0,
+                                s_size,
+                                0.0,
+                                float(show["rise"]),
+                            )
+                            s_trm = _mat_mul(show["ctm"], _mat_mul(show["tm"], s_ts))
+                            if piece:
+                                adv = max(1.0, _text_advance_em(piece) * s_hscale)
+                            else:
+                                units = (
+                                    len(raw_show) // 2
+                                    if len(raw_show) >= 2 and len(raw_show) % 2 == 0
+                                    else len(raw_show)
+                                )
+                                adv = max(1.0, units * 0.55 * s_hscale)
+                            corners = [
+                                page_point(0.0, -0.22, s_trm),
+                                page_point(adv, -0.22, s_trm),
+                                page_point(adv, 0.92, s_trm),
+                                page_point(0.0, 0.92, s_trm),
+                            ]
+                            box = _union_bbox(box, _bbox_of(corners))
+                        if box is not None:
+                            decoded = "".join(pieces).strip()
+                            self.texts.append(
+                                _TextItem(
+                                    page_number=self.page_number,
+                                    start=bt_start,
+                                    end=op.end,
+                                    source_xref=source_xref,
+                                    text=decoded,
+                                    bbox=box,
+                                    size=eff_size,
+                                    color=_clamp_rgb(color),
+                                    opacity=max(0.0, min(1.0, alpha)),
+                                    rotation=round(_angle_norm(rot), 1),
+                                    font=str(primary["font"]),
+                                    ocgs=tuple(active),
+                                    tiling=in_pattern,
+                                    order=self.order,
+                                )
+                            )
+                            self.order += 1
+                            mark_other()
                 in_text = False
-                text_show_count = 0
-                text_bytes = bytearray()
+                text_shows = []
                 continue
             if name == "Tf":
                 if len(args) >= 2:
@@ -1165,17 +1385,13 @@ class _Walker:
                         state["char_space"] = _first_num(args, 1, state["char_space"])
                     tlm = _mat_mul((1.0, 0.0, 0.0, 1.0, 0.0, -float(state["leading"])), tlm)
                     tm = tlm
-                    append_show_bytes(args[-1].value if args else b"")
+                    record_show(args[-1].value if args else b"")
                 else:
-                    append_show_bytes(args[0].value if args else b"")
-                if in_text:
-                    text_show_count += 1
+                    record_show(args[0].value if args else b"")
                 continue
             if name == "TJ":
                 if args:
-                    append_show_bytes(args[-1].value)
-                if in_text:
-                    text_show_count += 1
+                    record_show(args[-1].value)
                 continue
 
             # ---------- 路径 ----------
@@ -1568,118 +1784,116 @@ def _body_font_size(traces: list[_Trace]) -> float:
     return _weighted_median(strong or any_size or [])
 
 
-def _trace_key(size: float, color) -> tuple[int, int, int, int]:
-    def channel(value: float) -> int:
-        return int(math.floor(max(0.0, min(1.0, value)) * 5.0))
-
-    return (
-        int(round(size)),
-        channel(color[0]),
-        channel(color[1]),
-        channel(color[2]),
-    )
-
-
-_TRACE_KEY_DELTAS = sorted(
-    (
-        (ds, d0, d1, d2)
-        for ds in (0, -1, 1, -2, 2)
-        for d0 in (0, -1, 1)
-        for d1 in (0, -1, 1)
-        for d2 in (0, -1, 1)
-    ),
-    key=lambda d: abs(d[0]) + abs(d[1]) + abs(d[2]) + abs(d[3]),
-)
-
-
 def _pair_text_traces(texts: list[_TextItem], traces: list[_Trace]):
+    """按真实文字内容把内容流文本块与 MuPDF 文字追踪配对。
+
+    MuPDF 可能把一个 BT...ET 块拆成多个追踪条目，也可能把相邻块合并；
+    因此优先按归一化文字精确匹配或连续拼接匹配，并校验字号/角度/颜色/透明度，
+    不再按“同字号同颜色顺序”硬配，避免把 A 的追踪框和文字配到 B 的绘制块上。
+    """
     if not traces:
         return
-    buckets: dict[tuple, list[_Trace]] = defaultdict(list)
-    text_buckets: dict[str, list[_Trace]] = defaultdict(list)
-    for entry in traces:
-        buckets[_trace_key(entry.size, entry.color)].append(entry)
-        if entry.norm and len(entry.norm) >= 2:
-            text_buckets[entry.norm].append(entry)
-    pointers: dict[tuple, int] = {}
+    by_norm: dict[str, list[int]] = defaultdict(list)
+    for idx, entry in enumerate(traces):
+        if entry.norm:
+            by_norm[entry.norm].append(idx)
+    cursor = 0
 
-    def matches(entry: _Trace, item: _TextItem) -> bool:
-        if abs(entry.size - item.size) > max(0.35, item.size * 0.03):
+    def style_ok(entry: _Trace, item: _TextItem) -> bool:
+        if abs(entry.size - item.size) > max(0.6, item.size * 0.08):
             return False
-        if abs(entry.opacity - item.opacity) > 0.08 and not (
-            entry.opacity < 0.02 and item.opacity < 0.02
-        ):
+        if abs(entry.opacity - item.opacity) > 0.15:
             return False
-        if max(abs(entry.color[i] - item.color[i]) for i in range(3)) > 0.12:
+        if max(abs(entry.color[i] - item.color[i]) for i in range(3)) > 0.18:
             return False
         diff = abs(((entry.angle - item.rotation + 180.0) % 360.0) - 180.0)
-        return not (diff > 5.0 and abs(diff - 180.0) > 5.0)
+        return not (diff > 8.0 and abs(diff - 180.0) > 8.0)
+
+    def loose_style_ok(entry: _Trace, item: _TextItem) -> bool:
+        if abs(entry.size - item.size) > max(1.2, item.size * 0.15):
+            return False
+        diff = abs(((entry.angle - item.rotation + 180.0) % 360.0) - 180.0)
+        return not (diff > 10.0 and abs(diff - 180.0) > 10.0)
+
+    def apply(item: _TextItem, entries: list[_Trace]):
+        for entry in entries:
+            entry.used = True
+        item.trace_entries = list(entries)
+        joined = "".join(entry.text for entry in entries)
+        if joined.strip():
+            item.text = joined
+        box = None
+        for entry in entries:
+            box = _union_bbox(box, entry.bbox)
+        item.bbox = box
+        first = entries[0]
+        item.size = first.size
+        item.color = first.color
+        item.opacity = min(entry.opacity for entry in entries)
+        item.rotation = round(first.angle, 1)
+        layers = [entry.layer for entry in entries if entry.layer]
+        if layers:
+            item.ocgs = tuple(dict.fromkeys(list(item.ocgs) + layers))
 
     for item in texts:
         if item.size <= 0:
             continue
         dec = _PUNCT_RE.sub("", item.text).casefold()
-        base_key = _trace_key(item.size, item.color)
-        best = None
-        for delta in _TRACE_KEY_DELTAS:
-            key = (
-                base_key[0] + delta[0],
-                base_key[1] + delta[1],
-                base_key[2] + delta[2],
-                base_key[3] + delta[3],
-            )
-            entries = buckets.get(key)
-            if not entries:
-                continue
-            pointer = pointers.get(key, 0)
-            if pointer >= len(entries):
-                continue
-            scanned = 0
-            first_ok = None
-            first_ok_score = None
-            for idx in range(pointer, len(entries)):
-                entry = entries[idx]
-                if entry.used:
-                    if idx == pointer:
-                        pointer = idx + 1
-                    continue
-                if scanned >= 12:
-                    break
-                scanned += 1
-                if not matches(entry, item):
-                    continue
-                diff = abs(((entry.angle - item.rotation + 180.0) % 360.0) - 180.0)
-                score = abs(entry.size - item.size) + diff * 0.05
-                if dec and entry.norm == dec:
-                    score -= 100.0
-                if first_ok is None or score < first_ok_score:
-                    first_ok = entry
-                    first_ok_score = score
-                if dec and entry.norm == dec:
-                    break
-            pointers[key] = pointer
-            if first_ok is not None:
-                best = first_ok
-                break
-        if best is None and dec:
-            for entry in text_buckets.get(dec, []):
+        matched: list[_Trace] | None = None
+        matched_start = -1
+
+        if dec:
+            # 1) 单个追踪条目与文本块完全一致
+            for idx in by_norm.get(dec, []):
+                entry = traces[idx]
                 if entry.used:
                     continue
-                if abs(entry.size - item.size) <= max(1.0, item.size * 0.2):
-                    best = entry
+                if style_ok(entry, item) or loose_style_ok(entry, item):
+                    matched = [entry]
+                    matched_start = idx
                     break
-        if best is not None:
-            best.used = True
-            item.trace_entries.append(best)
-            if best.text.strip():
-                item.text = best.text
-            item.bbox = best.bbox
-            item.size = best.size
-            item.color = best.color
-            item.opacity = best.opacity
-            item.rotation = round(best.angle, 1)
-            if best.layer:
-                item.ocgs = tuple(dict.fromkeys(list(item.ocgs) + [best.layer]))
+            # 2) 一个文本块被拆成多个连续追踪条目，拼接后完全一致
+            if matched is None:
+                for start in range(cursor, len(traces)):
+                    entry = traces[start]
+                    if entry.used or not entry.norm or not dec.startswith(entry.norm):
+                        continue
+                    if not (style_ok(entry, item) or loose_style_ok(entry, item)):
+                        continue
+                    acc = entry.norm
+                    group = [entry]
+                    j = start + 1
+                    while j < len(traces) and len(acc) < len(dec):
+                        nxt = traces[j]
+                        if nxt.used:
+                            j += 1
+                            continue
+                        if not nxt.norm or not dec.startswith(acc + nxt.norm):
+                            break
+                        if not (style_ok(nxt, item) or loose_style_ok(nxt, item)):
+                            break
+                        group.append(nxt)
+                        acc += nxt.norm
+                        j += 1
+                    if acc == dec:
+                        matched = group
+                        matched_start = start
+                        break
+
+        # 3) 字体确实无法解码（dec 为空）时，才退回到按顺序的样式匹配
+        if matched is None and not dec:
+            for idx in range(cursor, len(traces)):
+                entry = traces[idx]
+                if entry.used:
+                    continue
+                if style_ok(entry, item):
+                    matched = [entry]
+                    matched_start = idx
+                    break
+
+        if matched is not None:
+            apply(item, matched)
+            cursor = max(cursor, matched_start + len(matched))
 
 
 def _dedupe_by_span(items: list, merge_fn):
@@ -1899,13 +2113,21 @@ def _analyze_page(
     page_w, page_h = walker.page_w, walker.page_h
 
     # 平铺：同页重复出现的相同文字，跨较大版面范围
-    groups: dict[str, list[_TextItem]] = defaultdict(list)
+    groups: dict[tuple, list[_TextItem]] = defaultdict(list)
     for item in texts:
         norm = _PUNCT_RE.sub("", item.text).casefold()
         if len(norm) >= 2:
-            groups[norm].append(item)
+            groups[
+                (
+                    norm,
+                    int(round(item.size * 2)),
+                    _hex(item.color),
+                    int(round(item.opacity * 20)),
+                    item.font,
+                )
+            ].append(item)
     tiled_reason: dict[int, str] = {}
-    for norm, members in groups.items():
+    for key, members in groups.items():
         if len(members) < 3:
             continue
         box = None
@@ -1919,23 +2141,23 @@ def _analyze_page(
         spread_ok = cover >= 0.06 or (uw >= 0.45 * page_w and uh >= 0.25 * page_h)
         if not spread_ok:
             continue
-        strong = any(
+        style_cue = any(
             _is_light(m.color, light_threshold)
             or m.opacity < opacity_threshold
             or _is_diagonal(m.rotation)
             or _is_wm_keyword(m.text)
-            or (m.size > 0 and m.size >= body_size * 1.15)
             for m in members
         )
-        if not strong:
-            strong = (
-                len(members) >= 8
-                and uw >= 0.45 * page_w
-                and uh >= 0.35 * page_h
-                and len(norm) <= 24
-            )
-        if not strong:
+        size_cue = any(m.size > 0 and m.size >= body_size * 1.15 for m in members)
+        if not (style_cue or size_cue):
             continue
+        if not style_cue:
+            # 深色不透明、仅凭字号偏大的重复文字：必须是真正的多行多列铺开，
+            # 避免把正文里反复出现的标题短语、栏目名当成平铺水印。
+            if len(members) < 4:
+                continue
+            if not (uw >= 0.30 * page_w and uh >= 0.30 * page_h):
+                continue
         label = f"平铺{len(members)}处"
         for member in members:
             tiled_reason[id(member)] = label

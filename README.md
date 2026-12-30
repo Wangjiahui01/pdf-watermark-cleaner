@@ -10,7 +10,7 @@
 
 ## 下载与使用
 
-1. 打开 [Releases](https://github.com/Wangjiahui01/pdf-watermark-cleaner/releases/latest)，下载 `pdf-watermark-cleaner-v1.2.0-windows-x64.zip`。
+1. 打开 [Releases](https://github.com/Wangjiahui01/pdf-watermark-cleaner/releases/latest)，下载 `pdf-watermark-cleaner-v1.2.1-windows-x64.zip`。
 2. 解压整个文件夹，运行 `PDF水印清理.exe`；`_internal` 运行目录需要保留。
 3. 导入 PDF，三种方式任选：
    - **直接拖入**：把一个或多个 PDF、或包含 PDF 的文件夹拖到窗口任意主要区域，松开鼠标即可加入队列；
@@ -93,7 +93,7 @@ python src\pdf_watermark_cleaner.py
 python -m pip install -r requirements-mcp.txt
 ```
 
-运行检查（23 项测试，覆盖基础行为、新增水印类型、拖放辅助与 MCP）：
+运行检查（28 项测试，覆盖基础行为、新增水印类型、字体解码、文字配对、拖放辅助与 MCP）：
 
 ```powershell
 python -m unittest discover -s tests -v
@@ -106,12 +106,12 @@ python -m pip install -r requirements-build.txt
 .\build_windows.ps1
 ```
 
-打包结果位于 `dist\PDF水印清理`，压缩下载包位于 `dist\pdf-watermark-cleaner-v1.2.0-windows-x64.zip`。
+打包结果位于 `dist\PDF水印清理`，压缩下载包位于 `dist\pdf-watermark-cleaner-v1.2.1-windows-x64.zip`。
 
 ## 检测思路
 
 1. **内容流解析**：用轻量 PDF 词法分析器读取页面和嵌入对象的绘制指令，跟踪 `q/Q` 图形状态、CTM、填充/描边颜色、`ExtGState` 透明度、文本矩阵、渲染模式与标记内容（BDC/EMC）。
-2. **文字追踪配对**：把内容流中的 `BT...ET` 文本块与 MuPDF 的文字追踪结果配对，取回真实文本、外框、方向与图层名；用分桶索引避免长文档上的平方级比较。
+2. **字体解码与文字追踪配对**：按字体的 UCS-2 编码或 `/ToUnicode` 映射把绘制指令中的原始字符串还原为 Unicode；同时把 `BT...ET` 文本块与 MuPDF 的文字追踪结果配对，取回真实文本、外框、方向与图层名；用分桶索引避免长文档上的平方级比较。
 3. **版式与语义判定**：综合颜色、透明度、字号、倾斜角、平铺重复、遮挡正文、水印关键词和图层名等证据；用空间网格索引加速重叠判断。
 4. **嵌入对象递归**：递归遍历 Form XObject 与平铺 Pattern，得到页面坐标下的大小和位置，并记录水印真正所在的流（页面流或嵌入对象流）。
 5. **无损裁剪**：对页面流或嵌入流裁剪目标绘制块，对注释对象直接删除；校验 `q/Q` 配平，跳过可能破坏版面的异常块。

@@ -45,7 +45,7 @@ $licenseOutput = Join-Path $appPath "licenses"
 New-Item -ItemType Directory -Force -Path $licenseOutput | Out-Null
 Copy-Item -Path (Join-Path $repoRoot "licenses\third-party\*") -Destination $licenseOutput -Force
 
-$archivePath = Join-Path $distPath "pdf-watermark-cleaner-v1.2.0-windows-x64.zip"
+$archivePath = Join-Path $distPath "pdf-watermark-cleaner-v1.2.1-windows-x64.zip"
 Compress-Archive -Path $appPath -DestinationPath $archivePath -CompressionLevel Optimal -Force
 $hash = Get-FileHash -LiteralPath $archivePath -Algorithm SHA256
 $checksumPath = "$archivePath.sha256"

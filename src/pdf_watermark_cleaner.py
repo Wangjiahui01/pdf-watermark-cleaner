@@ -10,8 +10,9 @@ import shutil
 import sys
 import tempfile
 import threading
+import unicodedata
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, font as tkfont, messagebox
 
 import tkinter as tk
 
@@ -153,6 +154,28 @@ def _work_area(root) -> tuple[int, int, int, int]:
     except Exception:
         pass
     return 0, 0, root.winfo_screenwidth(), root.winfo_screenheight()
+
+
+def _shorten_name(name: str, limit: int = 42) -> str:
+    """按显示宽度截断过长文件名，保留开头、结尾和扩展名。"""
+    def width(text: str) -> int:
+        return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F", "A") else 1 for ch in text)
+
+    if width(name) <= limit:
+        return name
+    tail_budget = 14
+    head_budget = max(8, limit - tail_budget - 1)
+    head = ""
+    for ch in name:
+        if width(head + ch) > head_budget:
+            break
+        head += ch
+    tail = ""
+    for ch in reversed(name):
+        if width(ch + tail) > tail_budget:
+            break
+        tail = ch + tail
+    return head + "…" + tail
 
 
 def _kind_label(cand) -> str:
@@ -371,12 +394,21 @@ class App(_TK_BASE):
         inner = tk.Frame(card, bg=PAPER)
         self.queue_inner = inner
 
+        list_wrap = tk.Frame(inner, bg=PAPER)
+        list_wrap.pack(fill="both", expand=True, padx=(12, 4), pady=(10, 12))
         self.file_list = tk.Listbox(
-            inner, activestyle="none", borderwidth=0, highlightthickness=0,
+            list_wrap, activestyle="none", borderwidth=0, highlightthickness=0,
             font=_f(10), selectbackground=INK_SOFT, selectforeground=TEXT,
-            bg=PAPER, fg=TEXT, relief="flat",
+            bg=PAPER, fg=TEXT, relief="flat", height=1,
         )
-        self.file_list.pack(fill="both", expand=True, padx=(12, 8), pady=(10, 12))
+        file_scroll = tk.Scrollbar(
+            list_wrap, orient="vertical", command=self.file_list.yview,
+            width=10, bd=0, relief="flat", bg=LINE, troughcolor=PAPER,
+            activebackground=INK_SOFT, highlightthickness=0,
+        )
+        self.file_list.configure(yscrollcommand=file_scroll.set)
+        self.file_list.pack(side="left", fill="both", expand=True)
+        file_scroll.pack(side="right", fill="y")
         self.file_list.bind("<<ListboxSelect>>", self.on_file_select)
         self.file_list.bind("<Button-1>", self._on_file_click, add="+")
 
@@ -424,12 +456,21 @@ class App(_TK_BASE):
         card.pack(fill="both", expand=True)
         inner = tk.Frame(card, bg=PAPER)
 
+        list_wrap = tk.Frame(inner, bg=PAPER)
+        list_wrap.pack(fill="both", expand=True, padx=(12, 4), pady=(10, 6))
         self.wm_list = tk.Listbox(
-            inner, activestyle="none", borderwidth=0, highlightthickness=0,
+            list_wrap, activestyle="none", borderwidth=0, highlightthickness=0,
             font=_f(9), selectbackground=VERMILION_SOFT, selectforeground=TEXT,
-            bg=PAPER, fg=TEXT, relief="flat",
+            bg=PAPER, fg=TEXT, relief="flat", height=1,
         )
-        self.wm_list.pack(fill="both", expand=True, padx=(12, 8), pady=(10, 6))
+        wm_scroll = tk.Scrollbar(
+            list_wrap, orient="vertical", command=self.wm_list.yview,
+            width=10, bd=0, relief="flat", bg=LINE, troughcolor=PAPER,
+            activebackground=INK_SOFT, highlightthickness=0,
+        )
+        self.wm_list.configure(yscrollcommand=wm_scroll.set)
+        self.wm_list.pack(side="left", fill="both", expand=True)
+        wm_scroll.pack(side="right", fill="y")
         self.wm_list.bind("<<ListboxSelect>>", self.on_wm_select)
         self.wm_list.bind("<Button-1>", self._on_wm_click, add="+")
 
@@ -607,16 +648,19 @@ class App(_TK_BASE):
                     st.create_line(cx, cy, cx, cy + dy * arm,
                                    fill=VERMILION, width=lw2, tags="mark")
                 # 标签：贴在框内顶部，白底衬托
-                label = (cand.text or "水印")[:12]
+                label = (cand.text or "水印").replace("\n", " ").strip()[:12]
                 tx, ty = bx0 + 4, by0 + 4
                 pad = 3
+                if not hasattr(self, "_mark_font"):
+                    self._mark_font = tkfont.Font(family=BODY, size=8)
+                text_w = self._mark_font.measure(label) if label else 0
                 st.create_rectangle(
-                    tx - pad, ty - pad, tx + 8 * len(label) + pad, ty + 13,
+                    tx - pad, ty - pad, tx + text_w + pad, ty + 15,
                     fill=PAPER, outline="", tags="mark",
                 )
                 st.create_text(
                     tx, ty, text=label, anchor="nw",
-                    fill=VERMILION, font=_f(8), tags="mark",
+                    fill=VERMILION, font=self._mark_font, tags="mark",
                 )
 
     def _draw_empty_stage(self, w, h):
@@ -816,7 +860,8 @@ class App(_TK_BASE):
                 tag = f"{pages}页 · {wm}处"
             else:
                 tag = "检测中"
-            self.file_list.insert("end", f"{mark}  {it['path'].name}    {tag}")
+            display_name = _shorten_name(it["path"].name, 56)
+            self.file_list.insert("end", f"{mark}  {display_name}    {tag}")
 
         # 汇总
         checked = sum(1 for i in range(len(self.files)) if self.selection.get(i, True))
@@ -1081,12 +1126,16 @@ class App(_TK_BASE):
                 continue
             cands = [c for r in it["reports"] for c in r.candidates]
             targets = []
+            selected_count = 0
             for j, c in enumerate(cands):
                 if not self.wm_selection.get((i, j), True):
                     continue
-                targets.extend(c.targets())
+                cand_targets = c.targets()
+                if cand_targets:
+                    selected_count += 1
+                    targets.extend(cand_targets)
             if targets:
-                jobs.append((i, it, targets))
+                jobs.append((i, it, targets, selected_count))
         if not jobs:
             messagebox.showinfo("没有可清理的内容", "所选文件里没有勾选任何水印。")
             return
@@ -1099,23 +1148,43 @@ class App(_TK_BASE):
         def worker():
             tmpdir = Path(tempfile.mkdtemp(prefix="pdf_wm_clean_"))
             staged = []
-            for n, (i, it, targets) in enumerate(jobs):
+            for n, (i, it, targets, selected_count) in enumerate(jobs):
                 src = it["path"]
                 tmp = tmpdir / f"job_{n}.pdf"
                 try:
                     removed, _ = wm_core.remove_watermarks(src, tmp, targets)
                     if removed > 0 and tmp.exists():
                         staged.append(
-                            {"index": i, "src": src, "tmp": tmp, "removed": removed, "error": ""}
+                            {
+                                "index": i,
+                                "src": src,
+                                "tmp": tmp,
+                                "removed": removed,
+                                "candidates": selected_count,
+                                "error": "",
+                            }
                         )
                     else:
                         staged.append(
-                            {"index": i, "src": src, "tmp": None, "removed": 0,
-                             "error": "目标已被跳过，未删除任何内容"}
+                            {
+                                "index": i,
+                                "src": src,
+                                "tmp": None,
+                                "removed": 0,
+                                "candidates": 0,
+                                "error": "目标已被跳过，未删除任何内容",
+                            }
                         )
                 except Exception as exc:
                     staged.append(
-                        {"index": i, "src": src, "tmp": None, "removed": 0, "error": str(exc)}
+                        {
+                            "index": i,
+                            "src": src,
+                            "tmp": None,
+                            "removed": 0,
+                            "candidates": 0,
+                            "error": str(exc),
+                        }
                     )
             self.after(0, self._on_staged, staged, tmpdir)
 
@@ -1207,7 +1276,13 @@ class App(_TK_BASE):
                         shutil.copyfile(job["tmp"], dst)
                     except Exception as exc:
                         failed.append(
-                            {"src": job["src"], "error": f"保存失败：{exc}", "tmp": None, "removed": 0}
+                            {
+                                "src": job["src"],
+                                "error": f"保存失败：{exc}",
+                                "tmp": None,
+                                "removed": 0,
+                                "candidates": 0,
+                            }
                         )
                         continue
                     saved.append((job, dst))
@@ -1223,14 +1298,14 @@ class App(_TK_BASE):
                     self.files[idx]["status"] = "done"
             self._refresh_all()
 
-            total_removed = sum(job["removed"] for job, _ in saved)
+            total_cleaned = sum(job.get("candidates", 0) for job, _ in saved)
             if len(saved) == 1:
                 where = str(saved[0][1])
-                lines = [f"已保存 1 个文件，共清理 {total_removed} 处水印。", "", f"保存位置：{where}"]
+                lines = [f"已保存 1 个文件，共清理 {total_cleaned} 处水印。", "", f"保存位置：{where}"]
             else:
                 where = str(Path(saved[0][1]).parent)
                 lines = [
-                    f"已保存 {len(saved)} 个文件，共清理 {total_removed} 处水印。",
+                    f"已保存 {len(saved)} 个文件，共清理 {total_cleaned} 处水印。",
                     "",
                     f"保存文件夹：{where}",
                 ]
@@ -1240,7 +1315,7 @@ class App(_TK_BASE):
                     for s in failed[:10]
                 ]
             messagebox.showinfo("完成", "\n".join(lines), parent=self)
-            self.status_var.set(f"完成：已保存 {len(saved)} 个文件，清理 {total_removed} 处水印")
+            self.status_var.set(f"完成：已保存 {len(saved)} 个文件，清理 {total_cleaned} 处水印")
         finally:
             self._busy = False
             self._set_clean_enabled(self._total_wm() > 0)
@@ -1270,9 +1345,13 @@ def run_cli(argv: list[str]) -> int:
     def handle_one(source: Path, target: Path):
         reports = wm_core.analyze_document(source)
         targets = []
+        cand_count = 0
         for r in reports:
             for c in r.candidates:
-                targets.extend(c.targets())
+                cand_targets = c.targets()
+                if cand_targets:
+                    cand_count += 1
+                    targets.extend(cand_targets)
         target.parent.mkdir(parents=True, exist_ok=True)
         if not targets:
             import shutil
@@ -1280,7 +1359,9 @@ def run_cli(argv: list[str]) -> int:
             shutil.copyfile(source, target)
             return True, f"{source.name}: 未检测到水印，已原样复制"
         removed, _ = wm_core.remove_watermarks(source, target, targets)
-        return removed > 0, f"{source.name}: {len(reports)}页，清理 {removed} 处"
+        if removed <= 0:
+            return False, f"{source.name}: {len(reports)}页，未删除任何水印"
+        return True, f"{source.name}: {len(reports)}页，清理 {cand_count} 处水印"
 
     final_ok = True
     try:

@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.2.1
+
+- Fixes garbled watermark labels: text is now decoded with each font's real encoding, including UCS-2 CMaps such as `UniGB-UCS2-H` and `Identity-H` fonts with `/ToUnicode` maps, instead of showing raw glyph bytes as Western characters.
+- Fixes watermark text pairing when a `BT...ET` block resets `Tm` to the identity matrix before `ET`; rotation, diagonal preview box and label background now match the actual watermark position.
+- Reworks text-trace pairing to match by decoded text (including consecutive split spans) plus style checks instead of style/order alone, so a watermark candidate can never inherit the text or bounding box of a different body block when MuPDF splits or reorders text spans.
+- Fixes false-positive tiled-text detection that could delete normal body phrases such as repeated "重点专项" in titles/paragraphs and "仪器仪表" in lists. Tiled grouping now requires the same text, size, color, opacity and font, and keeps style cues or genuine two-dimensional repetition.
+- Fixes GUI issues: watermark info text is no longer squeezed out by the listbox, both lists have vertical scrollbars, Chinese preview labels size their background by measured text width, long file names are elided with an ellipsis, and the cleaned-watermark count shown after saving matches the candidate count.
+- Adds regression tests for matrix resets, UCS-2/ToUnicode decoding, text pairing, tiled body phrases and file-name elision (28 tests total).
+
 ## v1.2.0
 
 - Adds drag and drop: drop one or more PDFs, or a folder, directly onto the window; the queue hint and empty preview explain the drop target.
